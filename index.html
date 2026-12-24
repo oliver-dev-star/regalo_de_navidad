@@ -1,0 +1,1319 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>Feliz navidad</title>
+    <style>
+    * { box-sizing: border-box; }
+    html, body {
+        width: 100%; height: 100%; margin: 0; overflow: hidden;
+        background: #03050c;
+    }
+    body { display: grid; place-items: center; transition: background 0.35s ease; }
+    body.rose-white { background: #ffffff; }
+    body.rose-black { background: #03050c; }
+    #stage {
+        position: relative;
+        width: min(100vw, 100vh);
+        height: min(100vw, 100vh);
+        overflow: hidden;
+        background: #03050c;
+        isolation: isolate;
+        transition: background 0.35s ease;
+    }
+    #stage.rose-white { background: #ffffff; }
+    #stage.rose-black { background: #03050c; }
+    #stage.view-roses #c { visibility: hidden; }
+    #c, #roseCanvas {
+        position: absolute; inset: 0;
+        display: block; width: 100%; height: 100%;
+    }
+    #c {
+        border: 2px solid #1c2842;
+        box-shadow: 0 12px 48px rgba(0, 0, 0, 0.85);
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+    }
+    #roseCanvas { pointer-events: none; }
+    .text {
+        position: absolute; left: 0; right: 0; z-index: 3;
+        text-align: center; padding: 0 18px;
+        pointer-events: none; user-select: none;
+        color: #f8e6bd;
+        font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+        text-shadow: 0 2px 12px #000, 0 0 22px rgba(255, 205, 135, .35);
+        transition: opacity 1.5s ease;
+    }
+    #start { top: 6%; font-size: clamp(14px, 2.4vmin, 22px); line-height: 1.8; }
+    #msg { bottom: 5%; opacity: 0; }
+    #msg h1 { margin: 0 0 8px; font-weight: 500; font-size: clamp(26px, 5vmin, 44px); }
+    #msg p { margin: 0; font-size: clamp(15px, 2.5vmin, 22px); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="c" width="1000" height="1000" aria-label="月光下的哥特式城堡"></canvas>
+  <canvas id="roseCanvas" width="1000" height="1000" aria-hidden="true"></canvas>
+  <div id="start" class="text">🎁<br>Toca al caballero para recibir el regalo</div>
+  <div id="msg" class="text"><h1 id="title">Feliz Navidad</h1><p id="note">Estas rosas no se marchitan</p></div>
+</div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+// ==========================================================
+// PALETA CALIBRADA (Atmósfera fría, sombras profundas y luna)
+// ==========================================================
+const P = {
+    skyTop:        '#0d1629',
+    skyMid:        '#1b2b47',
+    skyHorizon:    '#263a5c',
+    cloudDark:     '#1e304f',
+    cloudMid:      '#2c4269',
+    cloudLight:    '#3a5580',
+
+    spireFar:      '#23334f',
+    spireMid:      '#1a273f',
+    spireHi:       '#364b6e',
+    abyssFog:      '#192942',
+    abyssDark:     '#060a14',
+
+    mortar:        '#070b14',
+    bricks:        ['#111a2d', '#162138', '#1c2842', '#0e1526'],
+    brickEdgeHi:   '#394d70',
+
+    voussoirDark:  '#18233b',
+    voussoirMid:   '#22304d',
+    voussoirHi:    '#4a618a',
+    voussoirShad:  '#090e1a',
+
+    pillarShadow:  '#0b111f',
+    pillarBody:    '#162036',
+    pillarMid:     '#23314d',
+    pillarRim:     '#546c94',
+
+    rockVoid:      '#04060d',
+    rockShadow:    '#0a101f',
+    rockDark:      '#111a2e',
+    rockMid:       '#1c2a45',
+    rockLight:     '#2d4063',
+    rockRim:       '#526a94',
+    rootDark:      '#050811',
+
+    swordCore:     '#fff2e6',
+    swordGlow:     '#e87a5a'
+};
+
+// Generador determinista (semilla fija para composiciones estables)
+function createRng(seed) {
+    let a = seed >>> 0;
+    return function() {
+        a |= 0; a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+const rng = createRng(1337);
+
+// Dirección de luz de luna (cenital, leve inclinación derecha)
+const LIGHT_LEN = Math.hypot(0.2, -0.98);
+const LIGHT_DIR = { x: 0.2 / LIGHT_LEN, y: -0.98 / LIGHT_LEN };
+
+// Parámetros geométricos exactos del arco (29 dovelas, 0 solapamientos)
+const ARCH = {
+    cx: 500.0,
+    cy: 885.0,
+    rx: 272.0,
+    ry: 222.0,
+    thickness: 34.0,
+    keystoneExtra: 6.0,
+    nStones: 29,
+    mortarGap: 3.0
+};
+
+// ==========================================================
+// UTILIDADES BÁSICAS
+// ==========================================================
+function box(x, y, w, h, color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+}
+
+function fillPoly(pts, color) {
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+}
+
+function line(x1, y1, x2, y2, color, width) {
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+}
+
+// ==========================================================
+// MATEMÁTICA DE ARCO ELÍPTICO (LONGITUD DE ARCO + NORMALES)
+// ==========================================================
+function buildArchLookup(cfg, samples = 3000) {
+    const tStart = Math.PI;
+    const tEnd = 2 * Math.PI;
+    const ts = new Float64Array(samples);
+    const s = new Float64Array(samples);
+
+    let prevX = cfg.cx + cfg.rx * Math.cos(tStart);
+    let prevY = cfg.cy + cfg.ry * Math.sin(tStart);
+    ts[0] = tStart;
+    s[0] = 0;
+
+    for (let i = 1; i < samples; i++) {
+        const t = tStart + (tEnd - tStart) * (i / (samples - 1));
+        const x = cfg.cx + cfg.rx * Math.cos(t);
+        const y = cfg.cy + cfg.ry * Math.sin(t);
+        s[i] = s[i - 1] + Math.hypot(x - prevX, y - prevY);
+        ts[i] = t;
+        prevX = x;
+        prevY = y;
+    }
+
+    const totalLen = s[samples - 1];
+
+    function tFromS(targetS) {
+        if (targetS <= 0) return tStart;
+        if (targetS >= totalLen) return tEnd;
+        let lo = 0, hi = samples - 1;
+        while (lo + 1 < hi) {
+            const mid = (lo + hi) >> 1;
+            if (s[mid] <= targetS) lo = mid;
+            else hi = mid;
+        }
+        const alpha = (targetS - s[lo]) / (s[hi] - s[lo]);
+        return ts[lo] + alpha * (ts[hi] - ts[lo]);
+    }
+
+    function pointAndNormal(t) {
+        const px = cfg.cx + cfg.rx * Math.cos(t);
+        const py = cfg.cy + cfg.ry * Math.sin(t);
+        const nxRaw = cfg.ry * Math.cos(t);
+        const nyRaw = cfg.rx * Math.sin(t);
+        const nLen = Math.hypot(nxRaw, nyRaw);
+        return {
+            p: { x: px, y: py },
+            n: { x: nxRaw / nLen, y: nyRaw / nLen }
+        };
+    }
+
+    return { totalLen, tFromS, pointAndNormal };
+}
+
+function computeExtradosCurve(cfg, archData, steps = 160) {
+    const pts = [];
+    for (let i = 0; i <= steps; i++) {
+        const s = (i / steps) * archData.totalLen;
+        const t = archData.tFromS(s);
+        const { p, n } = archData.pointAndNormal(t);
+        pts.push({
+            x: p.x + n.x * cfg.thickness,
+            y: p.y + n.y * cfg.thickness
+        });
+    }
+    return pts;
+}
+
+// ==========================================================
+// CAPA 1: CIELO, NUBES ESCALONADAS Y AGUJAS LEJANAS
+// ==========================================================
+function drawSkyAndClouds() {
+    const grad = ctx.createLinearGradient(0, 0, 0, 620);
+    grad.addColorStop(0, P.skyTop);
+    grad.addColorStop(0.55, P.skyMid);
+    grad.addColorStop(1, P.skyHorizon);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 1000, 1000);
+
+    function drawCloudBand(x, y, w, h, layers) {
+        const colors = [P.cloudDark, P.cloudMid, P.cloudLight];
+        for (let l = 0; l < layers; l++) {
+            const c = colors[Math.min(l, 2)];
+            const lw = w * (1 - l * 0.22);
+            const lx = x + (w - lw) * (0.3 + l * 0.12);
+            const ly = y - l * (h * 0.55);
+            box(lx, ly, lw, h, c);
+            box(lx + lw * 0.12, ly - h * 0.4, lw * 0.55, h * 0.5, c);
+            box(lx + lw * 0.52, ly - h * 0.3, lw * 0.36, h * 0.4, c);
+        }
+    }
+
+    drawCloudBand(130, 210, 340, 32, 3);
+    drawCloudBand(530, 160, 330, 30, 3);
+    drawCloudBand(300, 310, 420, 28, 2);
+    drawCloudBand(610, 290, 270, 26, 3);
+    drawCloudBand(180, 420, 260, 24, 2);
+    drawCloudBand(560, 415, 290, 24, 2);
+}
+
+function drawDistantSpires() {
+    // Torre monumental izquierda (fondo lejano)
+    box(330, 0, 96, 560, P.spireMid);
+    box(312, 200, 132, 26, P.spireFar);
+    box(318, 194, 120, 6, P.spireHi);
+    box(348, 226, 60, 334, P.spireFar);
+    for (let x = 352; x < 404; x += 14) {
+        box(x, 226, 6, 334, P.spireMid);
+    }
+    // Contrafuertes de la aguja izquierda
+    fillPoly([
+        { x: 248, y: 560 }, { x: 266, y: 210 }, { x: 280, y: 120 },
+        { x: 294, y: 210 }, { x: 312, y: 560 }
+    ], P.spireFar);
+    box(276, 30, 8, 95, P.spireFar);
+
+    // Aguja delgada derecha
+    fillPoly([
+        { x: 642, y: 560 }, { x: 648, y: 310 }, { x: 668, y: 150 },
+        { x: 688, y: 310 }, { x: 694, y: 560 }
+    ], P.spireFar);
+    box(664, 55, 8, 100, P.spireFar);
+    box(634, 340, 68, 14, P.spireHi);
+    // Galería horizontal lejana
+    box(694, 365, 110, 14, P.spireMid);
+    box(694, 362, 110, 4, P.spireHi);
+
+    // Segunda aguja derecha más lejana
+    fillPoly([
+        { x: 745, y: 560 }, { x: 752, y: 360 }, { x: 768, y: 240 },
+        { x: 784, y: 360 }, { x: 792, y: 560 }
+    ], P.spireMid);
+
+    // Montañas oscuras tras la calzada
+    fillPoly([
+        { x: 0, y: 560 }, { x: 0, y: 320 }, { x: 140, y: 365 },
+        { x: 210, y: 295 }, { x: 320, y: 420 }, { x: 420, y: 490 },
+        { x: 520, y: 540 }, { x: 1000, y: 540 }, { x: 1000, y: 560 }
+    ], P.spireMid);
+}
+
+// ==========================================================
+// CAPA 2: ABISMO Y SILUETAS BAJO EL ARCO
+// ==========================================================
+function drawAbyssBackdrop() {
+    const abyssGrad = ctx.createLinearGradient(0, 640, 0, 1000);
+    abyssGrad.addColorStop(0, P.skyMid);
+    abyssGrad.addColorStop(0.55, P.abyssFog);
+    abyssGrad.addColorStop(1, P.abyssDark);
+    ctx.fillStyle = abyssGrad;
+    ctx.fillRect(0, 620, 1000, 380);
+
+    // Picos montañosos muy lejanos
+    fillPoly([
+        { x: 190, y: 1000 }, { x: 280, y: 810 }, { x: 390, y: 745 },
+        { x: 455, y: 785 }, { x: 520, y: 730 }, { x: 610, y: 815 },
+        { x: 720, y: 760 }, { x: 820, y: 1000 }
+    ], P.spireFar);
+
+    // Segundo cordón montañoso más cercano y oscuro
+    fillPoly([
+        { x: 180, y: 1000 }, { x: 265, y: 865 }, { x: 370, y: 830 },
+        { x: 460, y: 880 }, { x: 565, y: 825 }, { x: 660, y: 890 },
+        { x: 760, y: 840 }, { x: 840, y: 1000 }
+    ], P.spireMid);
+
+    // Velo de niebla inferior para reforzar profundidad vertical
+    const fogGrad = ctx.createLinearGradient(0, 810, 0, 1000);
+    fogGrad.addColorStop(0, 'rgba(25, 41, 66, 0.0)');
+    fogGrad.addColorStop(0.7, 'rgba(25, 41, 66, 0.35)');
+    fogGrad.addColorStop(1, 'rgba(6, 10, 20, 0.85)');
+    ctx.fillStyle = fogGrad;
+    ctx.fillRect(180, 810, 640, 190);
+}
+
+// ==========================================================
+// CAPA 3: SILLERÍA DEL PUENTE CON RECORTE EVENODD EXACTO
+// ==========================================================
+function drawSpandrelWall(extradosPts) {
+    ctx.save();
+
+    // Trazado compuesto: rectángulo exterior del muro - hueco bajo el trasdós
+    ctx.beginPath();
+    ctx.rect(0, 560, 1000, 360);
+
+    ctx.moveTo(extradosPts[0].x, 920);
+    ctx.lineTo(extradosPts[0].x, extradosPts[0].y);
+    for (let i = 1; i < extradosPts.length; i++) {
+        ctx.lineTo(extradosPts[i].x, extradosPts[i].y);
+    }
+    ctx.lineTo(extradosPts[extradosPts.length - 1].x, 920);
+    ctx.closePath();
+
+    ctx.clip('evenodd');
+
+    // Fondo de mortero oscuro
+    box(0, 560, 1000, 360, P.mortar);
+
+    // Hiladas de sillería con ligera variación de ancho y color
+    const brickH = 16;
+    const baseBrickW = 34;
+    let row = 0;
+
+    for (let py = 560; py < 920; py += brickH) {
+        let px = -((row % 2) * (baseBrickW * 0.5));
+        while (px < 1000) {
+            const bw = baseBrickW + Math.round((rng() - 0.5) * 6);
+            const tone = P.bricks[Math.floor(rng() * P.bricks.length)];
+
+            // Ladrillo principal con junta de mortero de 2 px
+            box(px + 1, py + 1, bw - 2, brickH - 2, tone);
+
+            // Bisel superior iluminado en algunas piedras
+            if (rng() > 0.35) {
+                ctx.fillStyle = 'rgba(74, 97, 138, 0.22)';
+                ctx.fillRect(Math.round(px + 2), Math.round(py + 1), Math.round(bw - 4), 2);
+            }
+            // Grieta ocasional / erosión oscura
+            if (rng() > 0.90) {
+                ctx.fillStyle = P.mortar;
+                ctx.fillRect(Math.round(px + bw * 0.35), Math.round(py + 2), 2, brickH - 5);
+            }
+            px += bw;
+        }
+        row++;
+    }
+
+    // Sombra de cornisa bajo la calzada (oclusión ambiental)
+    const corniceShad = ctx.createLinearGradient(0, 560, 0, 588);
+    corniceShad.addColorStop(0, 'rgba(4, 6, 13, 0.82)');
+    corniceShad.addColorStop(1, 'rgba(4, 6, 13, 0.0)');
+    ctx.fillStyle = corniceShad;
+    ctx.fillRect(0, 560, 1000, 28);
+
+    ctx.restore();
+}
+
+// ==========================================================
+// CAPA 4: DOVELAS DEL ARCO (0 SOLAPAMIENTOS + CLAVE CENTRAL)
+// ==========================================================
+function drawVoussoirArch(cfg, archData) {
+    const keystoneIdx = Math.floor(cfg.nStones / 2);
+
+    // Sombra interior del intradós (bóveda del puente)
+    ctx.beginPath();
+    for (let i = 0; i <= 120; i++) {
+        const s = (i / 120) * archData.totalLen;
+        const { p } = archData.pointAndNormal(archData.tFromS(s));
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+    }
+    ctx.strokeStyle = P.voussoirShad;
+    ctx.lineWidth = 8;
+    ctx.stroke();
+
+    // Construcción de cada cuña trapezoidal radial con juntas uniformes
+    for (let i = 0; i < cfg.nStones; i++) {
+        const s0 = (i / cfg.nStones) * archData.totalLen + cfg.mortarGap * 0.5;
+        const s1 = ((i + 1) / cfg.nStones) * archData.totalLen - cfg.mortarGap * 0.5;
+
+        const t0 = archData.tFromS(s0);
+        const t1 = archData.tFromS(s1);
+
+        const v0 = archData.pointAndNormal(t0);
+        const v1 = archData.pointAndNormal(t1);
+
+        const isKeystone = (i === keystoneIdx);
+        const d = cfg.thickness + (isKeystone ? cfg.keystoneExtra : 0);
+
+        const p0In = v0.p;
+        const p1In = v1.p;
+        const p0Out = { x: p0In.x + v0.n.x * d, y: p0In.y + v0.n.y * d };
+        const p1Out = { x: p1In.x + v1.n.x * d, y: p1In.y + v1.n.y * d };
+
+        const baseColor = isKeystone
+            ? P.voussoirMid
+            : (i % 2 === 0 ? P.voussoirMid : P.voussoirDark);
+
+        fillPoly([p0In, p1In, p1Out, p0Out], baseColor);
+
+        // Sombra de oclusión en la cara inferior (intradós)
+        ctx.beginPath();
+        ctx.moveTo(p0In.x, p0In.y);
+        ctx.lineTo(p1In.x, p1In.y);
+        ctx.strokeStyle = P.voussoirShad;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        // Luz de luna en la arista superior (trasdós)
+        ctx.beginPath();
+        ctx.moveTo(p0Out.x, p0Out.y);
+        ctx.lineTo(p1Out.x, p1Out.y);
+        ctx.strokeStyle = isKeystone ? P.pillarRim : P.voussoirHi;
+        ctx.lineWidth = isKeystone ? 3 : 2;
+        ctx.stroke();
+
+        // Contorno oscuro para remarcar la junta limpia
+        ctx.beginPath();
+        ctx.moveTo(p0In.x, p0In.y);
+        ctx.lineTo(p1In.x, p1In.y);
+        ctx.lineTo(p1Out.x, p1Out.y);
+        ctx.lineTo(p0Out.x, p0Out.y);
+        ctx.closePath();
+        ctx.strokeStyle = P.mortar;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        // Bisel vertical sutil en la clave central
+        if (isKeystone) {
+            const mIn = { x: (p0In.x + p1In.x) * 0.5, y: (p0In.y + p1In.y) * 0.5 };
+            const mOut = { x: (p0Out.x + p1Out.x) * 0.5, y: (p0Out.y + p1Out.y) * 0.5 };
+            line(
+                mIn.x + (mOut.x - mIn.x) * 0.2,
+                mIn.y + (mOut.y - mIn.y) * 0.2,
+                mIn.x + (mOut.x - mIn.x) * 0.8,
+                mIn.y + (mOut.y - mIn.y) * 0.8,
+                'rgba(84, 108, 148, 0.45)',
+                1.5
+            );
+        }
+    }
+}
+
+// ==========================================================
+// CAPA 5: CALZADA Y PARAPETO EROSIONADO
+// ==========================================================
+function drawDeckAndParapet() {
+    // Cornisa bajo la calzada
+    box(0, 554, 1000, 10, P.pillarShadow);
+    box(0, 550, 1000, 5, P.pillarMid);
+    box(0, 548, 1000, 3, P.pillarRim);
+
+    // Bloques erosionados / almenas bajas a lo largo del borde
+    let x = 0;
+    while (x < 1000) {
+        const w = 22 + Math.floor(rng() * 22);
+        if (rng() > 0.18) {
+            const h = 8 + Math.floor(rng() * 11);
+            const tone = (rng() > 0.5) ? P.pillarBody : P.pillarMid;
+            box(x, 548 - h, w - 2, h, tone);
+            box(x, 548 - h, w - 2, 2.5, P.pillarRim);
+            box(x + w - 4, 548 - h, 2, h, P.pillarShadow);
+        }
+        x += w;
+    }
+}
+
+// ==========================================================
+// CAPA 6: PILARES SIMÉTRICOS Y TORRES ACANALADAS
+// ==========================================================
+function drawGothicPillar(centerX) {
+    const x = centerX - 35; // Ancho cuerpo: 70 px
+
+    // Fuste inferior que desciende detrás de las rocas
+    box(x, 668, 70, 232, P.pillarBody);
+    for (let py = 672; py < 890; py += 22) {
+        box(x + 2, py, 66, 2, P.mortar);
+        const midLine = (Math.floor(py / 22) % 2 === 0) ? 35 : 22;
+        box(x + midLine, py, 2, 22, P.mortar);
+        box(x + 2, py + 2, 66, 2, 'rgba(84, 108, 148, 0.2)');
+    }
+    box(x, 668, 7, 232, P.pillarShadow);
+    box(x + 63, 668, 7, 232, P.pillarShadow);
+
+    // Moldura horizontal bajo el capitel
+    box(x - 6, 656, 82, 14, P.pillarMid);
+    box(x - 6, 656, 82, 3, P.pillarRim);
+    box(x - 6, 667, 82, 4, P.pillarShadow);
+
+    // Capitel principal (sobresale 8 px a cada lado)
+    box(x - 8, 560, 86, 96, P.pillarBody);
+    box(x - 10, 548, 90, 14, P.pillarMid);
+    box(x - 10, 548, 90, 3, P.pillarRim);
+
+    // Almenas del pilar
+    box(x - 8, 530, 20, 18, P.pillarMid);
+    box(x + 25, 530, 20, 18, P.pillarMid);
+    box(x + 58, 530, 20, 18, P.pillarMid);
+    box(x - 8, 530, 20, 3, P.pillarRim);
+    box(x + 25, 530, 20, 3, P.pillarRim);
+    box(x + 58, 530, 20, 3, P.pillarRim);
+
+    // Relieve gótico interior simétrico
+    box(x + 2, 572, 66, 76, P.pillarShadow);
+    box(x + 5, 575, 60, 70, P.pillarBody);
+    line(centerX, 575, centerX, 645, P.pillarShadow, 3);
+    line(centerX - 18, 588, centerX - 18, 632, P.pillarRim, 2);
+    line(centerX + 18, 588, centerX + 18, 632, P.pillarRim, 2);
+    line(centerX - 18, 632, centerX - 6, 632, P.pillarRim, 2);
+    line(centerX + 6, 632, centerX + 18, 632, P.pillarRim, 2);
+    line(centerX - 6, 632, centerX - 6, 622, P.pillarRim, 2);
+    line(centerX + 6, 632, centerX + 6, 622, P.pillarRim, 2);
+}
+
+function drawForegroundTower(side) {
+    const isLeft = (side === 'left');
+    const bodyX = isLeft ? 0 : 880;
+    const bodyW = 120;
+
+    box(bodyX, 140, bodyW, 420, P.pillarBody);
+    box(isLeft ? bodyW - 12 : bodyX, 140, 12, 420, P.pillarShadow);
+
+    // Fuste con columnas acanaladas verticales
+    for (let i = 10; i < 106; i += 22) {
+        const fx = bodyX + i;
+        box(fx, 255, 13, 305, P.pillarMid);
+        box(fx, 255, 3, 305, P.pillarRim);
+        box(fx + 13, 255, 6, 305, P.pillarShadow);
+    }
+
+    // Cornisa escalonada / ménsulas (sobresale hasta x=145 o x=855)
+    const flareX = isLeft ? 0 : 855;
+    box(flareX, 168, 145, 22, P.pillarMid);
+    box(flareX, 168, 145, 4, P.pillarRim);
+    box(flareX, 190, 145, 12, P.pillarShadow);
+
+    const step2X = isLeft ? 0 : 868;
+    box(step2X, 202, 132, 34, P.pillarBody);
+    box(step2X, 236, 132, 12, P.pillarMid);
+    box(step2X, 236, 132, 3, P.pillarRim);
+    for (let i = 12; i < 126; i += 22) {
+        box(step2X + i, 204, 10, 28, P.pillarShadow);
+        box(step2X + i + 2, 204, 6, 12, P.pillarMid);
+    }
+
+    // Parapeto superior con almenas
+    const topX = isLeft ? 0 : 862;
+    box(topX, 140, 138, 28, P.pillarBody);
+    for (let i = 6; i < 126; i += 30) {
+        box(topX + i, 124, 20, 16, P.pillarMid);
+        box(topX + i, 124, 20, 3, P.pillarRim);
+    }
+
+    // Base escalonada que conecta con la calzada
+    box(isLeft ? 0 : 870, 520, 130, 42, P.pillarMid);
+    box(isLeft ? 0 : 870, 520, 130, 3, P.pillarRim);
+}
+
+// ==========================================================
+// CAPA 7: ROCAS FACETADAS, OCLUSIÓN Y RAÍCES ORGÁNICAS
+// ==========================================================
+function drawFacetedBoulder(cx, cy, rx, ry, localSeed, tintShift = 0) {
+    const r = createRng(localSeed);
+    const n = 6 + Math.floor(r() * 3); // 6 a 8 vértices
+    const verts = [];
+
+    for (let i = 0; i < n; i++) {
+        const angle = (i / n) * Math.PI * 2 + (r() - 0.5) * 0.34;
+        const rad = 0.76 + r() * 0.32;
+        verts.push({
+            x: cx + rx * rad * Math.cos(angle),
+            y: cy + ry * rad * Math.sin(angle)
+        });
+    }
+
+    // Sombra de contacto detrás/debajo del bloque
+    const shadowVerts = verts.map(v => ({ x: v.x - 4, y: v.y + 6 }));
+    fillPoly(shadowVerts, P.rockVoid);
+
+    // Cresta interna ligeramente desplazada hacia la luz cenital
+    const peak = {
+        x: cx + rx * (0.06 + (r() - 0.5) * 0.14),
+        y: cy - ry * (0.14 + r() * 0.12)
+    };
+
+    // Sombreado de cada faceta por producto punto con la luz de luna
+    for (let i = 0; i < n; i++) {
+        const v1 = verts[i];
+        const v2 = verts[(i + 1) % n];
+
+        const mx = (v1.x + v2.x) * 0.5;
+        const my = (v1.y + v2.y) * 0.5;
+        const ox = mx - peak.x;
+        const oy = my - peak.y;
+        const oLen = Math.hypot(ox, oy) || 1;
+        const dp = (ox / oLen) * LIGHT_DIR.x + (oy / oLen) * LIGHT_DIR.y;
+
+        let color;
+        if (dp > 0.35 + tintShift) {
+            color = P.rockLight;
+        } else if (dp > -0.25 + tintShift) {
+            color = (r() > 0.45) ? P.rockMid : P.rockDark;
+        } else {
+            color = P.rockShadow;
+        }
+
+        fillPoly([peak, v1, v2], color);
+
+        // Arista superior iluminada en las facetas más expuestas
+        if (dp > 0.42 + tintShift) {
+            ctx.beginPath();
+            ctx.moveTo(v1.x, v1.y);
+            ctx.lineTo(v2.x, v2.y);
+            ctx.strokeStyle = P.rockRim;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+        }
+    }
+
+    // Contorno fino de oclusión ambiental para separar bloques vecinos
+    ctx.beginPath();
+    ctx.moveTo(verts[0].x, verts[0].y);
+    for (let i = 1; i < n; i++) ctx.lineTo(verts[i].x, verts[i].y);
+    ctx.closePath();
+    ctx.strokeStyle = P.rockVoid;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+}
+
+function drawBranchingRoot(x, y, angle, length, thickness, depth, r) {
+    if (depth <= 0 || length < 5) return;
+    const midX = x + Math.cos(angle + (r() - 0.5) * 0.28) * (length * 0.55);
+    const midY = y + Math.sin(angle + (r() - 0.5) * 0.28) * (length * 0.55);
+    const endX = x + Math.cos(angle) * length;
+    const endY = y + Math.sin(angle) * length;
+
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(midX, midY, endX, endY);
+    ctx.strokeStyle = P.rootDark;
+    ctx.lineWidth = thickness;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    const branches = 1 + (r() > 0.45 ? 1 : 0);
+    for (let i = 0; i < branches; i++) {
+        const spread = (i === 0 ? -1 : 1) * (0.28 + r() * 0.36);
+        drawBranchingRoot(
+            endX, endY,
+            angle + spread,
+            length * (0.62 + r() * 0.18),
+            Math.max(1.2, thickness * 0.68),
+            depth - 1,
+            r
+        );
+    }
+}
+
+function drawCliffs() {
+    // Masa base de los acantilados (respeta la abertura limpia del intradós)
+    fillPoly([
+        { x: 0, y: 1000 }, { x: 0, y: 615 }, { x: 95, y: 635 },
+        { x: 165, y: 685 }, { x: 205, y: 745 }, { x: 225, y: 805 },
+        { x: 245, y: 875 }, { x: 265, y: 955 }, { x: 325, y: 1000 }
+    ], P.rockVoid);
+
+    fillPoly([
+        { x: 1000, y: 1000 }, { x: 1000, y: 615 }, { x: 905, y: 635 },
+        { x: 835, y: 685 }, { x: 795, y: 745 }, { x: 775, y: 805 },
+        { x: 755, y: 875 }, { x: 735, y: 955 }, { x: 675, y: 1000 }
+    ], P.rockVoid);
+
+    // Acantilado izquierdo (plano posterior -> primer plano)
+    const leftBoulders = [
+        [35, 675, 58, 42, 0.15], [115, 700, 62, 46, 0.12], [180, 755, 48, 38, 0.10],
+        [45, 765, 72, 54, 0.12], [140, 825, 68, 52, 0.12], [205, 885, 52, 44, 0.10],
+        [65, 920, 85, 64, 0.15], [185, 965, 76, 56, 0.14],
+
+        [20, 645, 46, 32, -0.05], [90, 665, 50, 34, -0.04], [150, 720, 44, 30, 0.0],
+        [65, 735, 54, 38, -0.02], [130, 775, 50, 36, 0.0], [188, 820, 38, 30, 0.02],
+        [25, 835, 58, 42, 0.04], [100, 865, 54, 40, 0.0], [162, 905, 48, 36, 0.03],
+        [40, 955, 64, 44, 0.05], [122, 950, 56, 42, 0.02], [222, 945, 44, 34, 0.05],
+
+        [176, 692, 26, 20, -0.05], [208, 768, 24, 18, 0.0], [228, 845, 22, 18, 0.02],
+        [252, 918, 26, 20, 0.04], [285, 978, 32, 24, 0.06]
+    ];
+
+    // Acantilado derecho
+    const rightBoulders = [
+        [965, 675, 58, 42, 0.15], [885, 700, 62, 46, 0.12], [820, 755, 48, 38, 0.10],
+        [955, 765, 72, 54, 0.12], [860, 825, 68, 52, 0.12], [795, 885, 52, 44, 0.10],
+        [935, 920, 85, 64, 0.15], [815, 965, 76, 56, 0.14],
+
+        [980, 645, 46, 32, -0.05], [910, 665, 50, 34, -0.04], [850, 720, 44, 30, 0.0],
+        [935, 735, 54, 38, -0.02], [870, 775, 50, 36, 0.0], [812, 820, 38, 30, 0.02],
+        [975, 835, 58, 42, 0.04], [900, 865, 54, 40, 0.0], [838, 905, 48, 36, 0.03],
+        [960, 955, 64, 44, 0.05], [878, 950, 56, 42, 0.02], [778, 945, 44, 34, 0.05],
+
+        [824, 692, 26, 20, -0.05], [792, 768, 24, 18, 0.0], [772, 845, 22, 18, 0.02],
+        [748, 918, 26, 20, 0.04], [715, 978, 32, 24, 0.06]
+    ];
+
+    leftBoulders.forEach((b, i) => drawFacetedBoulder(b[0], b[1], b[2], b[3], 5000 + i * 31, b[4]));
+    rightBoulders.forEach((b, i) => drawFacetedBoulder(b[0], b[1], b[2], b[3], 9000 + i * 37, b[4]));
+
+    // Raíces oscuras colgando hacia el cañón
+    const rootRng = createRng(777);
+    const leftRoots = [
+        [200, 732, 0.45, 34, 3.6],
+        [218, 795, 0.62, 38, 4.0],
+        [236, 862, 0.55, 42, 4.2],
+        [262, 932, 0.40, 36, 3.5]
+    ];
+    const rightRoots = [
+        [800, 732, Math.PI - 0.45, 34, 3.6],
+        [782, 795, Math.PI - 0.62, 38, 4.0],
+        [764, 862, Math.PI - 0.55, 42, 4.2],
+        [738, 932, Math.PI - 0.40, 36, 3.5]
+    ];
+
+    leftRoots.forEach(rt => drawBranchingRoot(rt[0], rt[1], rt[2], rt[3], rt[4], 3, rootRng));
+    rightRoots.forEach(rt => drawBranchingRoot(rt[0], rt[1], rt[2], rt[3], rt[4], 3, rootRng));
+}
+
+// ==========================================================
+// RENDER PRINCIPAL (CAPAS DE ATRÁS HACIA ADELANTE)
+// ==========================================================
+function renderScene() {
+    const archData = buildArchLookup(ARCH, 3000);
+    const extradosPts = computeExtradosCurve(ARCH, archData, 160);
+
+    drawSkyAndClouds();
+    drawDistantSpires();
+    drawHillCastle();
+    drawAbyssBackdrop();
+    drawForegroundTower('left');
+    drawForegroundTower('right');
+    drawSpandrelWall(extradosPts);
+    drawVoussoirArch(ARCH, archData);
+    drawDeckAndParapet();
+    drawGothicPillar(225);
+    drawGothicPillar(775);
+    drawCliffs();
+
+    // Caballero de cuerpo completo apoyado exactamente en y = 548
+    drawKnightOnBridge(500, 548, 2);
+}
+
+const WINDOWS = [];   // every window rectangle, so we can animate it later
+function windowBox(x, y, w, h) {
+  box(x, y, w, h, '#e8935a');
+  WINDOWS.push([x, y, w, h]);
+}
+
+function drawHillCastle() {
+  // hill: darker than the sky so it reads as a silhouette
+  fillPoly([
+    { x: 40,  y: 560 }, { x: 110, y: 535 }, { x: 190, y: 500 },
+    { x: 260, y: 455 }, { x: 305, y: 395 }, { x: 330, y: 332 },
+    { x: 670, y: 332 }, { x: 695, y: 395 }, { x: 740, y: 455 },
+    { x: 810, y: 500 }, { x: 890, y: 535 }, { x: 960, y: 560 }
+  ], '#0c1424');
+
+  function drawSideTower(x, w, topY) {
+    const tipY = topY - 70;
+    box(x, topY, w, 330 - topY, '#101a2e');              // body
+    box(x, topY, w, 3, P.spireHi);                       // moonlit edge
+    fillPoly([
+      { x: x - 5, y: topY },
+      { x: x + w + 5, y: topY },
+      { x: x + w / 2, y: tipY }
+    ], '#101a2e');                                       // roof
+    line(x - 5, topY, x + w / 2, tipY, P.spireHi, 2);
+    line(x + w + 5, topY, x + w / 2, tipY, P.spireHi, 2);
+    for (let i = 0; i < 5; i++) {                        // windows
+      windowBox(x + w / 2 - 5, topY + 20 + i * 40, 10, 10);
+    }
+  }
+  drawSideTower(344, 56, 100);   // left tower
+  drawSideTower(600, 56, 100);   // right tower
+
+  // main keep + moonlit top edge
+  box(400, 150, 200, 180, '#101a2e');
+  box(400, 150, 200, 3, P.spireHi);
+
+  // battlements: 9 small blocks across the top
+  for (let k = 0; k < 9; k++) {
+    box(406 + k * 22, 134, 12, 16, '#101a2e');
+    box(406 + k * 22, 134, 12, 3, P.spireHi);
+  }
+
+  // warm windows: 2 rows x 5 columns
+  for (let row = 0; row < 2; row++) {
+    for (let col = 0; col < 5; col++) {
+      windowBox(423 + col * 36, 190 + row * 50, 10, 20);
+    }
+  }
+}
+
+const PAL_KNIGHT = {
+    '.': null,
+    'k': '#06080f',  // contorno oscuro / ranura del visor
+    'd': '#111622',  // sombra profunda / tabardo oscuro
+    'a': '#1d2536',  // acero oscuro base
+    'm': '#303b52',  // acero pizarra medio
+    's': '#4e5d78',  // placa de acero iluminada
+    'l': '#7c8ea8',  // reflejo de luna sobre acero
+    'h': '#c3d0e3',  // brillo especular plateado
+    'u': '#5c2d16',  // cuero oscuro / óxido profundo
+    'r': '#8f471e',  // óxido cobrizo / empuñadura
+    'o': '#c76e2c',  // óxido brillante
+    'g': '#d99a42',  // latón / hebilla / pomo / lazo
+    'y': '#f5cf78',  // brillo dorado
+    'v': '#1d3d22',  // tallo y hojas oscuras
+    'e': '#346b38',  // hojas iluminadas
+    'b': '#6e1024',  // sombra de rosa carmesí
+    'c': '#b81d38',  // pétalo medio
+    'p': '#eb4b62'   // brillo de pétalo
+};
+
+// Caballero de cuerpo completo: 48 x 76 píxeles
+const KNIGHT = [
+  '......................kkkk......................',
+  '.....................klsmlk.....................',
+  '....................ksshmssk....................',
+  '...................kammlmmmak...................',
+  '..................kasmmsmmmlak..................',
+  '..................kasmmsmmmlak..................',
+  '.................kassslsslsssak.................',
+  '.................kddddddddddddk.................',
+  '.................kakkukmdkokkak.................',
+  '.................kamkaksmkaksak.................',
+  '..................kmksksmksksk..................',
+  '..................kmkaklmkaksk..................',
+  '..................kakaksmkakak..................',
+  '.........kkkkkk..kkkdddsmdddkkk..kkkkkk.........',
+  '........klllhllkkmmkdddsmdddkmmkkllhlllk........',
+  '.......ksssssssskmmmmmmmmmmmmmmkssssssssk.......',
+  '.......ksslllllssmsssssssssrssmsslllllssk.......',
+  '......kasllllrllsasssorsssssssaslllllllsak......',
+  '.....kasssohlulsssassssssrossassslohrlsssak.....',
+  '.....kaasrsolssssagyghhhhhullaasssslsussaak.....',
+  '.....kaasssssssssaggghoghhhhhaasssssssssaak.....',
+  '......kaaaasssaaaauggllaalllaaaaaasssaaaak......',
+  '.......kssslssssaduruaaamaalaaaassslssssk.......',
+  '.......kkkkkkkkkddrodaaamaaaaaadkkkkkkkkk.......',
+  '........kmmmlmmmdduruaaasaaaaaadmmlmmmmk........',
+  '........kkkkkkkkkdrodaaamaaaaadkkkkkkkkk........',
+  '.........ksssssskduruaaamaaaamdkssssssk.........',
+  '........kmaaaakkkaslkaaamaaasadkkkaaaamkk.......',
+  '........kmlllllllaslkaaamaaaaadkkkaappbcpk......',
+  '........kmaaaasssaslkaaamaaaaadk.kaacbcbkk......',
+  '........kmaaroaaaaslkaaamaaaaadkkppbbcbppbk.....',
+  '........kmaaaaaaaarodayyyyyyadkkkcbcssscbck.....',
+  '........kmaaaaaaaaururyuuuugrrrrrbcbvsabcbk.....',
+  '.........kkkkkkooorodogugyugooooovaavsekkk......',
+  '..............kuuuuruuguuuuguuuuukeovelvk.......',
+  '.............kkkkkgygkggggggkkkkkkavvslk........',
+  '............ksllsggyggsldamdakssslaavsek........',
+  '............kmsaaagggdaasmmdakaaaaagyglvk.......',
+  '...........ksaakkagggdkkaasdakaaradavadk........',
+  '...........kakkkklsdmhakkkadakkkkkdlsmdk........',
+  '...........kkkslslskmhakdakdassslsdslsdk........',
+  '............kkaoalsdmhakdamdaaaaaaddvvdk........',
+  '.............kaaalsdmhakdamdaaaaaakevkk.........',
+  '.............kkkklskmhakdamdakkkkkkkvvk.........',
+  '..............ksllsdmhakdamdssslsk.kvkvk........',
+  '..............kaalsdmhakdamdaaaaakk.k.k.........',
+  '..............kaalskmhakdaadaaaaaadk............',
+  '.............kkkklsdmhakdaadkkkkkadk............',
+  '............kadaklsdmhakdaadakdkdadk............',
+  '............kadaklskmhakdaadakdkdadk............',
+  '............kadaklsdmhakdaadakdkdadk............',
+  '............kadaklsdmhakdaadakdkdadk............',
+  '............kadaklskmhakdaadakdkdadk............',
+  '............kadkklsdmhakdaadakdkkadk............',
+  '...........kdadadlsdmhdkkdaamaaddadak...........',
+  '...........kdadadlskmhdkkdaaaaaddadak...........',
+  '...........kdadaalsdmhakkaasslsadadak...........',
+  '...........kdadaalsdmhakkaossssadadak...........',
+  '...........kdadaalskmhkkkaaaaaaadadak...........',
+  '...........kdadaklsdmhk..kaaadakdadak...........',
+  '..........kadadadlsdmhk..kdamaaddadak...........',
+  '..........kadadadlskmhk..kdamsaddadak...........',
+  '..........kadadadmldhdk..kdamladdadadk..........',
+  '..........kadadadmldhdk..kdamladdadadk..........',
+  '..........kadadadmldhdk..kdamladdadadk..........',
+  '..........kadadadmldhdk..kdamladdadadk..........',
+  '...........kkkkkdmldhdk..kdrmsadkkkkk...........',
+  '...............kdmldhdk..kdamsddk...............',
+  '...............kdmldhdk..kdamsadk...............',
+  '...............kdmldhdk..kdamaadk...............',
+  '..............klllldhk....kaallllk..............',
+  '.............kdsssldhdk..kdasssssdk.............',
+  '.............kaaaaklkdk..kdaaaaaaak.............',
+  '............kddmmmmhmdk..kdmmmmmmddk............',
+  '............kkkkkkkkkkk..kkkkkkkkkkk............',
+  '.............kkkkkkkkk....kkkkkkkkk.............',
+];
+
+function drawKnightOnBridge(centerX = 500, deckY = 548, scale = 2) {
+    const spriteW = KNIGHT[0].length * scale;
+    const spriteH = KNIGHT.length * scale;
+    const x = Math.round(centerX - spriteW / 2);
+    const y = Math.round(deckY - spriteH);
+
+    // Sombra de contacto sobre la calzada para asentar al caballero
+    ctx.save();
+    ctx.fillStyle = 'rgba(4, 6, 13, 0.65)';
+    ctx.beginPath();
+    ctx.ellipse(centerX, deckY + 2, spriteW * 0.34, 5 * (scale / 2), 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    drawSprite(KNIGHT, x, y, scale, PAL_KNIGHT);
+}
+
+function drawSprite(rows, x, y, size, palette) {
+    for (let r = 0; r < rows.length; r++) {
+        for (let c = 0; c < rows[r].length; c++) {
+            const ch = rows[r][c];
+            const color = palette[ch];
+            if (!color) continue;
+            box(x + c * size, y + r * size, size, size, color);
+        }
+    }
+}
+
+renderScene();
+
+
+
+function toLetters(step = 2) {
+  const w = canvas.width, h = canvas.height;
+  const data = ctx.getImageData(0, 0, w, h).data; // colors of every pixel
+  const word = '圣诞城堡';
+
+  ctx.fillStyle = '#03050c';
+  ctx.fillRect(0, 0, w, h);                       // clear the canvas
+  ctx.font = `bold ${step}px monospace`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      const i = (((y + step / 2) | 0) * w + ((x + step / 2) | 0)) * 4;
+      ctx.fillStyle = `rgb(${data[i]},${data[i + 1]},${data[i + 2]})`;
+      ctx.globalAlpha = 0.4;
+      ctx.fillRect(x, y, step, step);             // soft color block behind
+      ctx.globalAlpha = 1;
+      ctx.fillText(word[(x / step + y / step) % word.length], x + step / 2, y + step / 2);
+    }
+  }
+}
+toLetters();
+
+
+// ==========================================================
+// 动画层：飘雪、城堡灯光，以及骑士触发的玫瑰礼物
+// ==========================================================
+const stage = document.getElementById('stage');
+const roseCanvas = document.getElementById('roseCanvas');
+const roseCtx = roseCanvas.getContext('2d');
+const startText = document.getElementById('start');
+const messageText = document.getElementById('msg');
+
+// Interaction cycle:
+// castle with prompt -> black roses with Chinese text -> knight without text -> repeat.
+let currentView = 'castle-intro';
+
+// Preserve the finished castle as a background; animation is drawn above it.
+const sceneBase = document.createElement('canvas');
+sceneBase.width = canvas.width;
+sceneBase.height = canvas.height;
+const sceneBaseCtx = sceneBase.getContext('2d');
+sceneBaseCtx.drawImage(canvas, 0, 0);
+
+// Snowflakes start at different heights so the snowfall is visible immediately.
+const snowflakes = Array.from({ length: 155 }, (_, i) => ({
+    x: Math.random() * 1000,
+    y: Math.random() * 1000,
+    speed: 18 + Math.random() * 46,
+    drift: -7 + Math.random() * 14,
+    radius: i < 18 ? 2.1 + Math.random() * 1.1 : 0.65 + Math.random() * 1.45,
+    alpha: 0.28 + Math.random() * 0.58,
+    phase: Math.random() * Math.PI * 2
+}));
+
+function drawWindowGlow(time) {
+    ctx.save();
+    for (let i = 0; i < WINDOWS.length; i++) {
+        const [x, y, w, h] = WINDOWS[i];
+        const pulse = 0.07 + 0.10 * (0.5 + 0.5 * Math.sin(time * 2.1 + i * 1.37));
+        ctx.fillStyle = `rgba(255, 166, 91, ${pulse})`;
+        ctx.fillRect(x - 1, y - 1, w + 2, h + 2);
+    }
+    ctx.restore();
+}
+
+function drawSnow(time, dt) {
+    ctx.save();
+    ctx.fillStyle = '#fff8e9';
+    for (const flake of snowflakes) {
+        flake.y += flake.speed * dt;
+        flake.x += (flake.drift + Math.sin(time * 0.8 + flake.phase) * 5) * dt;
+        if (flake.y > 1010) {
+            flake.y = -8 - Math.random() * 35;
+            flake.x = Math.random() * 1000;
+        }
+        if (flake.x < -10) flake.x = 1010;
+        if (flake.x > 1010) flake.x = -10;
+
+        const shimmer = 0.82 + 0.18 * Math.sin(time * 1.8 + flake.phase);
+        ctx.globalAlpha = flake.alpha * shimmer;
+        ctx.beginPath();
+        ctx.arc(flake.x, flake.y, flake.radius, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    ctx.restore();
+}
+
+// ----- Rose artwork: adapted from the separate Christmas-roses page -----
+const ROSE_W = 400, ROSE_H = 560;
+const ROSE_BUILD_TIME = 5;
+const roseArt = document.createElement('canvas');
+const roseArtCtx = roseArt.getContext('2d', { willReadFrequently: true });
+const roseScale = Math.min(1000 / ROSE_W, 800 / ROSE_H);
+const roseOffsetX = (1000 - ROSE_W * roseScale) / 2;
+const roseOffsetY = 20;
+roseArt.width = Math.round(ROSE_W * roseScale);
+roseArt.height = Math.round(ROSE_H * roseScale);
+roseArtCtx.setTransform(roseScale, 0, 0, roseScale, 0, 0);
+
+function roseLine(g, x1, y1, x2, y2, color) {
+    g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2);
+    g.strokeStyle = color; g.lineWidth = 6; g.stroke();
+}
+
+function roseLeaf(g, x, y, angle, len) {
+    g.save(); g.translate(x, y); g.rotate(angle);
+    g.beginPath(); g.moveTo(0, 0);
+    g.quadraticCurveTo(len / 2, -len / 2.5, len, 0);
+    g.quadraticCurveTo(len / 2, len / 2.5, 0, 0);
+    g.fillStyle = '#2f7d32'; g.fill();
+    roseLine(g, 0, 0, len, 0, '#7fc466');
+    g.restore();
+}
+
+function drawRose(g, x, y, r, turn) {
+    g.save(); g.translate(x, y); g.scale(1, .92); g.rotate(turn);
+    [[1, 5], [.8, 5], [.62, 4], [.45, 3], [.3, 3]].forEach(([s, n], i) => {
+        const p = r * s;
+        const fill = g.createRadialGradient(0, 0, p * .1, 0, 0, p);
+        fill.addColorStop(0, '#520014');
+        fill.addColorStop(.6, i % 2 ? '#a80828' : '#cf1234');
+        fill.addColorStop(1, '#ff455f');
+        for (let k = 0; k < n; k++) {
+            g.rotate(Math.PI * 2 / n);
+            g.beginPath(); g.moveTo(0, 0);
+            g.bezierCurveTo(-p * 1.2, p * .2, -p * .7, p * 1.15, 0, p * .95);
+            g.bezierCurveTo(p * .7, p * 1.15, p * 1.2, p * .2, 0, 0);
+            g.fillStyle = fill; g.fill();
+            g.lineWidth = 3.5; g.strokeStyle = '#2a0008'; g.stroke();
+            g.beginPath(); g.moveTo(-p * .55, p * .78);
+            g.quadraticCurveTo(0, p * 1.05, p * .55, p * .78);
+            g.lineWidth = 3; g.strokeStyle = '#ff8090'; g.stroke();
+        }
+        g.rotate(.7);
+    });
+    g.beginPath();
+    for (let a = 0; a < 11; a += .3) {
+        g.lineTo(Math.cos(a) * a * r * .02, Math.sin(a) * a * r * .02);
+    }
+    g.lineWidth = 3; g.strokeStyle = '#ff6a7e'; g.stroke();
+    g.restore();
+}
+
+function drawRoseBow(g) {
+    const gold = g.createLinearGradient(100, 350, 300, 470);
+    ['#8d5c12', '#ffd873', '#a76d1c', '#ffe29a', '#8d5c12'].forEach((c, i) => gold.addColorStop(i / 4, c));
+    g.fillStyle = gold; g.strokeStyle = '#4d2f04'; g.lineWidth = 3;
+    for (const d of [-1, 1]) {
+        g.beginPath(); g.moveTo(200, 395);
+        g.quadraticCurveTo(200 + d * 45, 430, 200 + d * 82, 502);
+        g.lineTo(200 + d * 58, 490); g.lineTo(200 + d * 46, 515);
+        g.quadraticCurveTo(200 + d * 24, 440, 200, 402); g.fill(); g.stroke();
+        g.beginPath(); g.moveTo(200, 392);
+        g.bezierCurveTo(200 + d * 55, 328, 200 + d * 118, 350, 200 + d * 96, 394);
+        g.bezierCurveTo(200 + d * 90, 436, 200 + d * 40, 420, 200, 395);
+        g.fill(); g.stroke();
+    }
+    g.beginPath(); g.ellipse(200, 394, 16, 13, 0, 0, 7); g.fill(); g.stroke();
+}
+
+function buildRoseParticles() {
+    const sample = document.createElement('canvas');
+    sample.width = ROSE_W; sample.height = ROSE_H;
+    const g = sample.getContext('2d', { willReadFrequently: true });
+    const roses = [[200,75,50],[122,112,48],[280,116,50],[200,160,56],[80,188,46],[320,190,46],[136,234,52],[266,236,52],[200,280,44]];
+
+    roses.forEach(([x, y], i) => {
+        roseLine(g, x, y, 200, 392, '#2f6b2a');
+        roseLine(g, 200, 392, 150 + i * 12.5, 538, i % 2 ? '#459a3a' : '#2a5e26');
+    });
+    [[95,245,2.7,62],[305,245,.45,62],[135,292,2.4,68],[265,292,.75,68],
+     [82,135,3.5,55],[318,135,-.35,55],[175,325,2,52],[228,325,1.1,52]]
+        .forEach(a => roseLeaf(g, ...a));
+    roses.forEach(([x, y, r], i) => drawRose(g, x, y, r, i * 1.3));
+    drawRoseBow(g);
+
+    const data = g.getImageData(0, 0, ROSE_W, ROSE_H).data;
+    const list = [];
+    for (let y = 2.1, row = 0; y < ROSE_H; y += 4.2, row++) {
+        for (let x = 1.7, col = 0; x < ROSE_W; x += 3.4, col++) {
+            const i = ((y | 0) * ROSE_W + (x | 0)) * 4;
+            const r = data[i], gr = data[i + 1], b = data[i + 2], a = data[i + 3];
+            if (a < 120) continue;
+            const word = gr > r ? '叶' : gr > r * .5 ? '礼物' : '玫瑰';
+            list.push({
+                x, y, ch: word[(col + row) % word.length], color: `rgb(${r},${gr},${b})`,
+                sx: x + (Math.random() - .5) * 300,
+                sy: y + 80 + Math.random() * 250,
+                delay: (1 - y / ROSE_H) * ROSE_BUILD_TIME * .75 + Math.random() * .8,
+                done: false
+            });
+        }
+    }
+    return list;
+}
+
+const roseParticles = buildRoseParticles();
+function setRoseFont(g) {
+    g.font = 'bold 5px monospace';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+}
+function drawRoseGlyph(g, p) {
+    g.fillStyle = p.color;
+    g.globalAlpha = .42;
+    g.fillRect(p.x - 1.7, p.y - 2.1, 3.4, 4.2);
+    g.globalAlpha = 1;
+    g.fillText(p.ch, p.x, p.y);
+}
+function resetRoseArt() {
+    roseArtCtx.setTransform(1, 0, 0, 1, 0, 0);
+    roseArtCtx.clearRect(0, 0, roseArt.width, roseArt.height);
+    roseArtCtx.setTransform(roseScale, 0, 0, roseScale, 0, 0);
+    setRoseFont(roseArtCtx);
+    roseParticles.forEach(p => p.done = false);
+}
+
+let roseStartTime = 0;
+
+function drawRoseReveal(time) {
+    roseCtx.setTransform(1, 0, 0, 1, 0, 0);
+    roseCtx.clearRect(0, 0, roseCanvas.width, roseCanvas.height);
+    if (currentView !== 'roses-white' && currentView !== 'roses-black') return;
+
+    const elapsed = time - roseStartTime;
+    roseCtx.save();
+    // A very gentle sway, pivoting at the base of the bouquet.
+    const pivotX = roseOffsetX + 200 * roseScale;
+    const pivotY = roseOffsetY + 538 * roseScale;
+    roseCtx.translate(pivotX, pivotY);
+    roseCtx.rotate(Math.sin(time * 1.1) * .014);
+    roseCtx.translate(-pivotX, -pivotY);
+
+    roseCtx.drawImage(roseArt, roseOffsetX, roseOffsetY);
+    roseCtx.translate(roseOffsetX, roseOffsetY);
+    roseCtx.scale(roseScale, roseScale);
+    setRoseFont(roseCtx);
+
+    for (const p of roseParticles) {
+        if (p.done) continue;
+        const q = (elapsed - p.delay) / .9;
+        if (q <= 0) continue;
+        if (q >= 1) {
+            drawRoseGlyph(roseArtCtx, p);
+            drawRoseGlyph(roseCtx, p);
+            p.done = true;
+            continue;
+        }
+        const eased = 1 - (1 - q) ** 3;
+        roseCtx.globalAlpha = q;
+        roseCtx.fillStyle = p.color;
+        roseCtx.fillText(
+            p.ch,
+            p.sx + (p.x - p.sx) * eased,
+            p.sy + (p.y - p.sy) * eased
+        );
+    }
+    roseCtx.globalAlpha = 1;
+    roseCtx.restore();
+
+    // Show the Chinese message after the bouquet has finished forming.
+    messageText.style.opacity = currentView === 'roses-black' && elapsed > ROSE_BUILD_TIME ? '1' : '0';
+}
+
+function applyView() {
+    const roseWhite = currentView === 'roses-white';
+    const roseBlack = currentView === 'roses-black';
+    const showingRoses = roseWhite || roseBlack;
+
+    stage.classList.toggle('view-roses', showingRoses);
+    stage.classList.toggle('rose-white', roseWhite);
+    stage.classList.toggle('rose-black', roseBlack);
+    document.body.classList.toggle('rose-white', roseWhite);
+    document.body.classList.toggle('rose-black', roseBlack);
+
+    startText.style.opacity = currentView === 'castle-intro' ? '1' : '0';
+    messageText.style.opacity = '0';
+    stage.style.cursor = 'default';
+}
+
+function isKnightClick(event) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (event.clientX - rect.left) * (canvas.width / rect.width);
+    const y = (event.clientY - rect.top) * (canvas.height / rect.height);
+    // The knight sprite is centered at x=500 and stands from y=396 to y=548.
+    return x >= 430 && x <= 570 && y >= 380 && y <= 565;
+}
+
+function openGift() {
+    // Every reveal uses the black background and the Chinese message.
+    currentView = 'roses-black';
+    roseStartTime = performance.now() / 1000;
+    resetRoseArt();
+    applyView();
+}
+
+function returnToKnight() {
+    currentView = 'castle-silent';
+    messageText.style.opacity = '0';
+    roseCtx.clearRect(0, 0, roseCanvas.width, roseCanvas.height);
+    applyView();
+}
+
+stage.addEventListener('click', event => {
+    if (currentView === 'roses-white' || currentView === 'roses-black') {
+        returnToKnight();
+        return;
+    }
+    if (isKnightClick(event)) openGift();
+});
+stage.addEventListener('pointermove', event => {
+    if (currentView === 'roses-white' || currentView === 'roses-black') {
+        stage.style.cursor = 'pointer';
+        return;
+    }
+    stage.style.cursor = isKnightClick(event) ? 'pointer' : 'default';
+});
+stage.addEventListener('pointerleave', () => { stage.style.cursor = 'default'; });
+
+let previousFrame = 0;
+function animateScene(now) {
+    const time = now / 1000;
+    const dt = previousFrame ? Math.min((now - previousFrame) / 1000, .05) : 0;
+    previousFrame = now;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(sceneBase, 0, 0);
+    drawWindowGlow(time);
+    drawSnow(time, dt);
+    drawRoseReveal(time);
+    requestAnimationFrame(animateScene);
+}
+
+resetRoseArt();
+applyView();
+requestAnimationFrame(animateScene);
+
+</script>
+</body>
+</html>
